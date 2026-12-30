@@ -8,12 +8,8 @@
 /* ---------- глобальное состояние ---------- */
 const state = {
   offset: 0,          // серверное время − локальное, мс
-  timeOk: false,      // удалось ли сверить часы
-  accounts: [],       // найденные в тексте аккаунты [{label, key}]
-  active: -1,         // индекс выбранного аккаунта
   lastStep: -1,       // последний 30-секундный интервал
   code: '',           // текущий код
-  timer: 0,           // id таймера
 };
 
 const $ = (s) => document.querySelector(s);
@@ -31,7 +27,6 @@ const copyBtn = $('#copyBtn');
 const copyBtnText = $('#copyBtnText');
 const pasteBtn = $('#pasteBtn');
 const clearBtn = $('#clearBtn');
-const accountsEl = $('#genAccounts');
 
 const PERIOD = 30;
 
@@ -80,66 +75,43 @@ const step = (t) => Math.floor(t / 1000 / PERIOD);
 
 /* ---------- разбор вставленного текста ---------- */
 
-// ключ из одной строки: otpauth-ссылка, строка бота или сам ключ
-function parseLine(line) {
+// ключ из текста: otpauth-ссылка, строка бота или сам ключ
+function parseKey(text) {
   // otpauth://totp/…?…secret=КЛЮЧ…
-  const m = line.match(/secret=([A-Za-z2-7]{8,})/i);
-  if (/otpauth:/i.test(line) && m) return m[1];
-  if (/otpauth-migration:/i.test(line)) return { err: 'migration' };
+  const m = text.match(/secret=([A-Za-z2-7]{8,})/i);
+  if (/otpauth:/i.test(text) && m) return m[1];
+  if (/otpauth-migration:/i.test(text)) return { err: 'migration' };
 
   // почта | пароль | ключ | ссылка (или короче)
-  if (line.includes('|')) {
-    const parts = line.split('|').map((p) => p.trim());
+  if (text.includes('|')) {
+    const parts = text.split('|').map((p) => p.trim());
     if (parts.length >= 3) return parts[2];
     // два поля: ищем похожее на base32
     const cand = parts.find((p) => b32clean(p).length >= 8 && b32clean(p) === p.replace(/[\s-]/g, '').toUpperCase());
     if (cand) return cand;
     return null;
   }
-  return line;
-}
-
-function parseInput(text) {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const found = [];
-  for (const line of lines) {
-    if (/otpauth-migration:/i.test(line)) return { err: 'migration' };
-    const raw = parseLine(line);
-    if (!raw) continue;
-    const bytes = b32decode(raw);
-    if (!bytes) continue;
-    found.push({ label: labelFor(line), key: b32clean(raw), bytes });
-    if (found.length >= 6) break;
-  }
-  return { accounts: found };
-}
-
-function labelFor(line) {
-  if (line.includes('|')) {
-    const first = line.split('|')[0].trim();
-    if (/@/.test(first)) return first;
-  }
-  if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(line)) return line;
-  return null;
+  return text;
 }
 
 /* ---------- вывод кода ---------- */
 
+let secret = null; // Uint8Array текущего секрета
+
 async function refreshCode() {
-  const acc = state.accounts[state.active];
-  if (!acc) return;
+  if (!secret) return;
   const s = step(now());
-  state.code = await totp(acc.bytes, s);
-  const next = await totp(acc.bytes, s + 1);
-  paintCode(state.code, cells);
+  state.code = await totp(secret, s);
+  const next = await totp(secret, s + 1);
+  paintCode(state.code);
   nextEl.textContent = next;
   copyBtn.disabled = false;
   codeBox.setAttribute('aria-label', 'Код ' + state.code + '. Нажмите, чтобы скопировать');
 }
 
-function paintCode(code, targets) {
+function paintCode(code) {
   outEl.classList.remove('empty');
-  targets.forEach((c, i) => {
+  cells.forEach((c, i) => {
     c.textContent = code[i];
     c.style.setProperty('--i', i);
     c.classList.remove('pop');
@@ -149,6 +121,7 @@ function paintCode(code, targets) {
 }
 
 function clearOutput() {
+  secret = null;
   state.code = '';
   state.lastStep = -1;
   outEl.classList.add('empty');
@@ -162,7 +135,7 @@ function clearOutput() {
 /* ---------- главный цикл ---------- */
 
 function loop() {
-  if (!state.accounts[state.active]) return;
+  if (!secret) return;
   const s = step(now());
   const secLeft = PERIOD - (Math.floor(now() / 1000) % PERIOD);
 
@@ -192,24 +165,14 @@ const plural = (n, a, b, c) => {
 let debounce = 0;
 input.addEventListener('input', () => {
   clearBtn.hidden = !input.value;
-  autosize();
   clearTimeout(debounce);
   debounce = setTimeout(handleInput, 120);
 });
 
-function autosize() {
-  input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight, 180) + 'px';
-}
-
 async function handleInput() {
   const text = input.value.trim();
-  state.accounts = [];
-  state.active = -1;
-  accountsEl.hidden = true;
-  accountsEl.innerHTML = '';
-  outEl.hidden = !text;
   clearOutput();
+  outEl.hidden = !text;
 
   if (!text) {
     setMsg('Пробелы и строчные буквы не мешают.', '');
@@ -220,42 +183,19 @@ async function handleInput() {
     return;
   }
 
-  const res = parseInput(text);
-  if (res.err === 'migration') {
+  const res = parseKey(text);
+  if (res && res.err === 'migration') {
     setMsg('Это ссылка вида otpauth-migration (из Google Authenticator). Нужен сам ключ или обычная ссылка otpauth://totp.', 'warn');
     return;
   }
-  if (!res.accounts.length) {
+
+  secret = res ? b32decode(res) : null;
+  if (!secret) {
     setMsg('Ключ не найден. Вставьте ключ, строку из бота или ссылку otpauth.', 'warn');
     return;
   }
 
-  state.accounts = res.accounts;
-
-  if (res.accounts.length > 1) {
-    res.accounts.forEach((a, i) => {
-      const chip = document.createElement('button');
-      chip.type = 'button';
-      chip.className = 'chip';
-      chip.innerHTML = (a.label ? '<b>' + esc(a.label) + '</b>' : '') +
-        '<span>•••• ' + a.key.slice(-4) + '</span>';
-      chip.addEventListener('click', () => selectAccount(i));
-      accountsEl.appendChild(chip);
-    });
-    accountsEl.hidden = false;
-    selectAccount(0);
-  } else {
-    selectAccount(0);
-    setMsg('Ключ распознан: ' + res.accounts[0].key.length + ' символов. Код обновляется каждые 30 секунд.', 'ok');
-  }
-}
-
-function selectAccount(i) {
-  state.active = i;
-  state.lastStep = -1;
-  [...accountsEl.children].forEach((c, j) => c.classList.toggle('chip--on', j === i));
-  const a = state.accounts[i];
-  setMsg('Ключ распознан: ' + a.key.length + ' символов. Код обновляется каждые 30 секунд.', 'ok');
+  setMsg('Ключ распознан: ' + b32clean(res).length + ' символов. Код обновляется каждые 30 секунд.', 'ok');
   loop();
 }
 
@@ -263,9 +203,6 @@ function setMsg(text, kind) {
   msgEl.textContent = text;
   msgEl.className = 'gen-msg' + (kind ? ' gen-msg--' + kind : '');
 }
-
-const esc = (s) => s.replace(/[&<>"]/g, (c) =>
-  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 /* ---------- буфер обмена ---------- */
 
@@ -326,10 +263,8 @@ async function syncTime() {
     const drift = server - Date.now();
     if (Math.abs(drift) < 60_000) {
       state.offset = 0; // расхождение копеечное — не трогаем
-      state.timeOk = true;
     } else {
       state.offset = drift;
-      state.timeOk = true;
     }
     clockEl.innerHTML = 'Время сверено с сервером' +
       (state.offset ? ' — часы устройства сбиты на ' + Math.round(Math.abs(state.offset) / 1000) + ' с' : '');
@@ -339,20 +274,7 @@ async function syncTime() {
   }
 }
 
-/* ---------- мелочи: меню, скролл-анимации, прожектор ---------- */
-
-document.querySelector('[data-burger]').addEventListener('click', (e) => {
-  const b = e.currentTarget;
-  const nav = document.querySelector('.nav');
-  const open = nav.classList.toggle('open');
-  b.setAttribute('aria-expanded', open);
-});
-document.querySelectorAll('.nav a').forEach((a) =>
-  a.addEventListener('click', () => {
-    document.querySelector('.nav').classList.remove('open');
-    document.querySelector('[data-burger]').setAttribute('aria-expanded', 'false');
-  })
-);
+/* ---------- скролл-анимации, прожектор ---------- */
 
 const io = new IntersectionObserver((ents) => {
   ents.forEach((en) => {
@@ -377,4 +299,4 @@ if (spot && matchMedia('(pointer:fine)').matches) {
 clearOutput();
 syncTime();
 setInterval(syncTime, 5 * 60 * 1000);
-state.timer = setInterval(loop, 250);
+setInterval(loop, 250);
